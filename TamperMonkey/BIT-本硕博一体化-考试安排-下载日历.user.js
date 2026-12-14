@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BIT-本硕博一体化-考试安排-下载日历
 // @namespace    http://tampermonkey.net/
-// @version      0.3.2
+// @version      0.3.3
 // @description  生成未完成考试的 iCalendar 文件并下载
 // @license      GPL-3.0-or-later
 // @supportURL   https://github.com/YDX-2147483647/BIT-enhanced/issues
@@ -43,15 +43,6 @@
       return '0' + number.toString()
     }
     return number.toString()
-  }
-  function iCal_time_format (date) {
-    // https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Date/toISOString#description
-    return date.getFullYear() +
-            pad(date.getMonth() + 1) +
-            pad(date.getDate()) +
-            'T' + pad(date.getHours()) +
-            pad(date.getMinutes()) +
-            pad(date.getSeconds())
   }
   function iCal_UTC_time_format (date) {
     // https://developer.mozilla.org/zh-CN/docs/Web/JavaScript/Reference/Global_Objects/Date/toISOString#description
@@ -95,53 +86,58 @@
     return name
   }
 
-  function get_detail (card_view) {
-    const select = selector => card_view.querySelector(selector).textContent
-
-    const event = {}
-    event.summary = '期末考试：' + trim_course_name(select('h3'))
-    event.location = trim_place_name(select('.bh-mt-16 >  div:nth-child(2) span'))
-
-    const time_range_str = card_view.querySelector(
-      '.bh-mt-16 >  div:nth-child(1) > div:first-child > span'
-    ).childNodes[1].textContent
-    const time_range_groups = time_range_str.match(
-      /^(?<date>\d{4}-\d{2}-\d{2}) (?<start_time>\d{2}:\d{2})-(?<end_time>\d{2}:\d{2})\(星期.\)$/
-    ).groups
-
-    event.start = new Date(time_range_groups.date + ' ' + time_range_groups.start_time)
-    event.end = new Date(time_range_groups.date + ' ' + time_range_groups.end_time)
-
-    return event
+  function icsText (value) {
+    return value.replace(/\\/g, '\\\\').replace(/\r\n?|\n/g, '\\n').replace(/[,;]/g, '\\$&')
   }
 
-  let _count_iCal = 0
-  function detail_to_iCal_event (detail) {
-    const uid = `${(new Date()).toISOString()}-${pad(_count_iCal)}@ydx`
-    _count_iCal++
+  function get_detail (card, title) {
+    const node = card.querySelector('.bh-mt-16 >  div:nth-child(1) > div:first-child > span')
+    const time = node && (node.textContent || node.childNodes[1]?.textContent)
+    const range = time && time.match(/(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[-–—至]\s*(\d{1,2}:\d{2})(?!\d)/)
+    if (!title || !range) return null
 
-    return `BEGIN:VEVENT
-            SUMMARY:${detail.summary}
-            DTSTART;VALUE=DATE-TIME:${iCal_time_format(detail.start)}
-            DTEND;VALUE=DATE-TIME:${iCal_time_format(detail.end)}
-            DTSTAMP;VALUE=DATE-TIME:${iCal_UTC_time_format(new Date())}
-            UID:${uid}
-            LOCATION:${detail.location}
-            END:VEVENT
-            `.replace(/\s{4,}/gm, '\n')
+    const [, day, from, to] = range
+    const beijing = value => new Date(day + 'T' + value.padStart(5, '0') + ':00+08:00')
+    const start = beijing(from)
+    const end = beijing(to)
+    if (!(end > start) || new Date(start.getTime() + 8 * 3600000).toISOString().slice(0, 10) !== day) return null
+    const place = card.querySelector('.bh-mt-16 >  div:nth-child(2) span')?.textContent || ''
+    const id = card.dataset?.examId || title.replace(/\s/g, '') + ':' + start.toISOString()
+    return {
+      summary: '期末考试：' + trim_course_name(title),
+      location: trim_place_name(place),
+      uid: encodeURIComponent(id) + '@exam.bit.edu.cn',
+      start,
+      end
+    }
   }
 
   function generate_iCal () {
-    let cal = `BEGIN:VCALENDAR
-            VERSION:2.0
-            PRODID:-//YDX//BIT iCalendar//
-            `.replace(/\s{4,}/gm, '\n')
-    document.querySelectorAll(tests_to_take).forEach(c => {
-      cal += detail_to_iCal_event(get_detail(c))
+    const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//YDX//BIT iCalendar//']
+    const skipped = []
+    const stamp = iCal_UTC_time_format(new Date())
+    document.querySelectorAll(tests_to_take).forEach((card, i) => {
+      const title = card.querySelector('h3')?.textContent?.trim()
+      const detail = get_detail(card, title)
+      if (!detail) {
+        skipped.push(title || ('第 ' + (i + 1) + ' 项'))
+        return
+      }
+      lines.push(
+        'BEGIN:VEVENT',
+        'SUMMARY:' + icsText(detail.summary),
+        'DTSTART:' + iCal_UTC_time_format(detail.start),
+        'DTEND:' + iCal_UTC_time_format(detail.end),
+        'DTSTAMP:' + stamp,
+        'UID:' + detail.uid,
+        'LOCATION:' + icsText(detail.location),
+        'END:VEVENT'
+      )
     })
-    cal += 'END:VCALENDAR\n'
-
-    return cal
+    if (skipped.length) alert('以下考试的课程或时间无法识别，未导出，请核对：\n' + skipped.join('\n'))
+    if (!lines.includes('BEGIN:VEVENT')) return ''
+    lines.push('END:VCALENDAR', '')
+    return lines.join('\r\n')
   }
 
   function create_download_btn () {
@@ -150,8 +146,14 @@
     btn.download = `考试安排-${filename_date_format(new Date())}.ics`
     document.querySelector(tests_to_take_btn).children[1].children[0].appendChild(btn)
 
-    btn.addEventListener('click', () => {
-      const blob = new Blob([generate_iCal()], { type: 'text/calendar' })
+    btn.addEventListener('click', event => {
+      const ics = generate_iCal()
+      if (!ics) {
+        event.preventDefault()
+        return
+      }
+      if (btn.href) URL.revokeObjectURL(btn.href)
+      const blob = new Blob([ics], { type: 'text/calendar' })
       btn.href = URL.createObjectURL(blob)
     })
   }
